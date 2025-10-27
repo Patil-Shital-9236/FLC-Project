@@ -1,23 +1,19 @@
-
-# app.py (complete, session-based auth, role-based access control)
+# app.py (complete, session + role-based + optimized dashboard)
 from functools import wraps
 import os
 from datetime import datetime
-from collections import defaultdict
-
 from dotenv import load_dotenv
-from flask import (
-    Flask, render_template, request, redirect, url_for, session, flash
-)
+from flask import Flask, render_template, request, redirect, url_for, session, flash
 from flask_sqlalchemy import SQLAlchemy
 from flask_bcrypt import Bcrypt
 import logging
+import pytz
 
-# Load .env if present
 load_dotenv()
 
 # --- App config ---
 app = Flask(__name__, template_folder="templates", static_folder="static")
+app.jinja_env.globals.update(now=datetime.utcnow)
 app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "dev_secret_key")
 app.config["SQLALCHEMY_DATABASE_URI"] = os.environ.get(
     "DATABASE_URL",
@@ -25,7 +21,7 @@ app.config["SQLALCHEMY_DATABASE_URI"] = os.environ.get(
 )
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
 
-# --- Logging (debug friendly) ---
+# --- Logging ---
 logging.basicConfig(level=logging.DEBUG)
 app.logger.setLevel(logging.DEBUG)
 
@@ -33,29 +29,42 @@ app.logger.setLevel(logging.DEBUG)
 db = SQLAlchemy(app)
 bcrypt = Bcrypt(app)
 
-# --- Models ---
+# --- Context processors ---
+@app.context_processor
+def inject_current_user():
+    return {"current_user": session}
+
+
+LOCAL_TZ = pytz.timezone("Asia/Kolkata")
+
+@app.context_processor
+def inject_datetime():
+    def localtime(dt):
+        if not dt:
+            return ""
+        # convert UTC from DB to local timezone
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=pytz.utc)
+        return dt.astimezone(LOCAL_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    return dict(localtime=localtime)
+
+
+
 class User(db.Model):
     __tablename__ = "users"
     id = db.Column(db.Integer, primary_key=True)
     username = db.Column(db.String(80), unique=True, nullable=False)
     password = db.Column(db.String(200), nullable=False)
-    role = db.Column(db.String(30), nullable=False)  # 'Supplier', 'Intermediate', 'End User'
+    role = db.Column(db.String(30), nullable=False)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
-
-    def __repr__(self):
-        return f"<User {self.username} ({self.role})>"
 
 class DispatchData(db.Model):
     __tablename__ = "dispatch_data"
     id = db.Column(db.Integer, primary_key=True)
-
     from_user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False)
     to_user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
-
-    # Add dispatch type and parent link
-    dispatch_type = db.Column(db.String(20), nullable=False, default="empty")  # 'empty' or 'filled'
+    dispatch_type = db.Column(db.String(20), nullable=False, default="empty")
     parent_dispatch_id = db.Column(db.Integer, db.ForeignKey("dispatch_data.id"), nullable=True)
-
     from_role = db.Column(db.String(30), nullable=False)
     to_role = db.Column(db.String(30), nullable=False)
     component = db.Column(db.String(100), nullable=False)
@@ -68,12 +77,7 @@ class DispatchData(db.Model):
     # Relationships
     sender = db.relationship("User", foreign_keys=[from_user_id], backref="dispatches_sent", lazy=True)
     receiver = db.relationship("User", foreign_keys=[to_user_id], backref="dispatches_received", lazy=True)
-
-    # self-referential parent-child relationship
     parent = db.relationship("DispatchData", remote_side=[id], backref="children", lazy=True)
-
-    def __repr__(self):
-        return f"<Dispatch {self.id} {self.from_role}->{self.to_role} ({self.dispatch_type}) x{self.flc_qty}>"
 
 class Returned(db.Model):
     __tablename__ = "returned"
@@ -85,51 +89,54 @@ class Returned(db.Model):
     remarks = db.Column(db.String(500), nullable=True)
     date_time = db.Column(db.DateTime, default=datetime.utcnow)
 
-    def __repr__(self):
-        return f"<Return {self.id} dispatch:{self.dispatch_id} x{self.flc_qty}>"
+    # Relationships
+    from_user = db.relationship("User", foreign_keys=[from_user_id], lazy=True)
+    to_user = db.relationship("User", foreign_keys=[to_user_id], lazy=True)
+    dispatch = db.relationship("DispatchData", foreign_keys=[dispatch_id], lazy=True)
 
-# --- Components list (example). Replace/fetch from DB when ready ---
-COMPONENTS = ["Oil Pan", "Engine Block", "Gearbox", "Suspension Kit", "Brake Assembly"]
+
+# Use UTC for default
+class Component(db.Model):
+    __tablename__ = 'components'
+
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(255), unique=True, nullable=False)
+    description = db.Column(db.Text)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
 # ---------- AUTH / ROLE DECORATORS ----------
 def login_required(f):
-    """Simple session-based login_required decorator."""
     @wraps(f)
-    def decorated_function(*args, **kwargs):
+    def decorated(*args, **kwargs):
         if not session.get("user_id"):
             flash("Please log in first.", "warning")
             return redirect(url_for("login"))
         return f(*args, **kwargs)
-    return decorated_function
+    return decorated
 
 def role_required(*roles):
-    """Restrict a route to one or more allowed roles (works with session['role'])."""
     def wrapper(f):
         @wraps(f)
-        def decorated_function(*args, **kwargs):
-            user_role = session.get("role")
-            if user_role not in roles:
+        def decorated(*args, **kwargs):
+            if session.get("role") not in roles:
                 flash("Access denied for your role.", "danger")
                 return redirect(url_for("dashboard"))
             return f(*args, **kwargs)
-        return decorated_function
+        return decorated
     return wrapper
 
 # ------------------- AUTH ROUTES -------------------
 @app.route("/", methods=["GET", "POST"])
 def login():
-    # If already logged in, go to dashboard
     if session.get("user_id"):
         return redirect(url_for("dashboard"))
 
     error = None
     if request.method == "POST":
-        app.logger.debug("Login form data: %s", dict(request.form))
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
         user = User.query.filter_by(username=username).first()
         if user and bcrypt.check_password_hash(user.password, password):
-            # set session
             session["user_id"] = user.id
             session["role"] = user.role
             session["username"] = user.username
@@ -137,7 +144,6 @@ def login():
             return redirect(url_for("dashboard"))
         else:
             error = "Invalid username or password"
-            app.logger.debug("Login failed for user=%s", username)
     return render_template("index.html", error=error)
 
 @app.route("/signup", methods=["GET", "POST"])
@@ -146,7 +152,6 @@ def signup():
         return redirect(url_for("dashboard"))
     error = None
     if request.method == "POST":
-        app.logger.debug("Signup form data: %s", dict(request.form))
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
         role = request.form.get("role", "").strip()
@@ -164,10 +169,13 @@ def signup():
     return render_template("signup.html", error=error)
 
 @app.route("/logout")
+@login_required
 def logout():
     session.clear()
-    flash("Logged out", "info")
+    flash("Logged out successfully.", "info")
     return redirect(url_for("login"))
+
+
 
 # ------------------- DASHBOARD -------------------
 @app.route('/dashboard')
@@ -175,11 +183,12 @@ def logout():
 def dashboard():
     role = session.get('role')
     username = session.get('username')
+    user_id = session.get('user_id')
 
     if role == 'Supplier':
-        # Supplier: Dispatches sent to B + Returns received (to Supplier)
+        # Dispatches sent to Intermediate and Returns received
         sent_dispatches = DispatchData.query.filter_by(from_role='Supplier').order_by(DispatchData.date_time.desc()).all()
-        received_returns = Returned.query.filter_by(to_user_id=session.get("user_id")).order_by(Returned.date_time.desc()).all()
+        received_returns = Returned.query.filter_by(to_user_id=user_id).order_by(Returned.date_time.desc()).all()
         return render_template(
             'dashboard.html',
             role=role,
@@ -188,7 +197,7 @@ def dashboard():
         )
 
     elif role == 'Intermediate':
-        # Intermediate: Receives from A + Sends to C
+        # Receives from Supplier and Sends to End User
         received_dispatches = DispatchData.query.filter_by(to_role='Intermediate').order_by(DispatchData.date_time.desc()).all()
         sent_dispatches = DispatchData.query.filter_by(from_role='Intermediate').order_by(DispatchData.date_time.desc()).all()
         return render_template(
@@ -198,182 +207,21 @@ def dashboard():
             sent_dispatches=sent_dispatches
         )
 
+    elif role == 'End User':
+        # Receives from Intermediate
+        received_dispatches = DispatchData.query.filter_by(to_role='End User').order_by(DispatchData.date_time.desc()).all()
+        sent_returns = Returned.query.filter_by(from_user_id=user_id).order_by(Returned.date_time.desc()).all()
+        return render_template(
+            'dashboard.html',
+            role=role,
+            received_dispatches=received_dispatches,
+            sent_returns=sent_returns
+        )
+
     else:
         flash("Invalid role session. Please log in again.", "danger")
         return redirect(url_for('logout'))
-
 # ------------------- DISPATCH CREATE -------------------
-# @app.route('/dispatch_create', methods=['GET', 'POST'])
-# @login_required
-# @role_required('Supplier', 'Intermediate')
-# def dispatch_create():
-#     current_user_id = session["user_id"]
-#     current_user = User.query.get(current_user_id)
-#     if not current_user:
-#         flash("Invalid session user. Please login again.", "danger")
-#         return redirect(url_for("logout"))
-
-#     role = current_user.role
-#     error = None
-#     receiver_candidates = []
-#     end_users = []
-#     parent_dispatches = []
-
-#     # If Supplier: list Intermediate users to send empties to.
-#     # If Intermediate: list potential End Users + list of A->B empty dispatches received (as parents).
-#     if role == "Supplier":
-#         receiver_candidates = User.query.filter_by(role="Intermediate").order_by(User.username).all()
-#     elif role == "Intermediate":
-#         end_users = User.query.filter_by(role="End User").order_by(User.username).all()
-#         # Candidate parent A->B empty dispatches that are Received and still have empties available
-#         empties = DispatchData.query.filter_by(to_user_id=current_user_id, dispatch_type="empty", status="Received").all()
-#         for d in empties:
-#             consumed = db.session.query(db.func.coalesce(db.func.sum(DispatchData.flc_qty), 0)).filter(DispatchData.parent_dispatch_id == d.id).scalar() or 0
-#             available = d.flc_qty - consumed
-#             if available > 0:
-#                 parent_dispatches.append((d, available))
-
-#     if request.method == "POST":
-#         app.logger.debug("Dispatch create form data: %s", dict(request.form))
-#         try:
-#             component = request.form.get("component", "").strip()
-#             flc_qty = int(request.form.get("flc_qty", "0"))
-#             component_qty = int(request.form.get("component_qty", "0"))
-#             remarks = request.form.get("remarks", "").strip()
-#         except ValueError:
-#             error = "Quantities must be integers."
-
-#         if not error and (not component or flc_qty <= 0 or component_qty <= 0):
-#             error = "Please provide component and positive quantities."
-
-#         if not error:
-#             if role == "Supplier":
-#                 try:
-#                     to_user_id = int(request.form.get("to_user_id"))
-#                 except Exception:
-#                     error = "Select a valid Intermediate to send empties to."
-#                     return render_template("dispatch_create.html", role=role, receiver_candidates=receiver_candidates, error=error)
-
-#                 to_user = User.query.get(to_user_id)
-#                 if not to_user or to_user.role != "Intermediate":
-#                     error = "Selected receiver is not an Intermediate user."
-#                     return render_template("dispatch_create.html", role=role, receiver_candidates=receiver_candidates, error=error)
-
-#                 new_dispatch = DispatchData(
-#                     from_user_id=current_user_id,
-#                     to_user_id=to_user_id,
-#                     dispatch_type="empty",
-#                     parent_dispatch_id=None,
-#                     from_role=current_user.role,
-#                     to_role=to_user.role,
-#                     component=component,
-#                     flc_qty=flc_qty,
-#                     component_qty=component_qty,
-#                     status="Pending",
-#                     remarks=remarks,
-#                     date_time=datetime.utcnow()
-#                 )
-#                 try:
-#                     db.session.add(new_dispatch)
-#                     db.session.commit()
-#                     flash(f"Empty dispatch created (ID: {new_dispatch.id})", "success")
-#                     return redirect(url_for("dispatch_create"))
-#                 except Exception as e:
-#                     db.session.rollback()
-#                     app.logger.exception("Failed to create supplier dispatch")
-#                     error = f"DB error: {e}"
-
-#             elif role == "Intermediate":
-#                 parent_id_raw = request.form.get("parent_dispatch_id", "").strip()
-#                 to_user_raw = request.form.get("to_user_id", "").strip()  # can be existing user id or 'other'
-
-#                 if to_user_raw == "other":
-#                     end_user_name = request.form.get("end_user_name", "").strip()
-#                     if not end_user_name:
-#                         error = "Please enter End User name when selecting Other."
-#                         return render_template("dispatch_create.html", role=role, end_users=end_users, parent_dispatches=parent_dispatches, error=error)
-#                     to_user = User.query.filter_by(username=end_user_name, role="End User").first()
-#                     if not to_user:
-#                         dummy_pw = bcrypt.generate_password_hash(os.urandom(16)).decode("utf-8")
-#                         try:
-#                             to_user = User(username=end_user_name, password=dummy_pw, role="End User")
-#                             db.session.add(to_user)
-#                             db.session.commit()
-#                         except Exception as e:
-#                             db.session.rollback()
-#                             app.logger.exception("Failed to create End User")
-#                             error = f"Failed to create End User: {e}"
-#                             return render_template("dispatch_create.html", role=role, end_users=end_users, parent_dispatches=parent_dispatches, error=error)
-#                     to_user_id = to_user.id
-#                 else:
-#                     try:
-#                         to_user_id = int(to_user_raw)
-#                     except Exception:
-#                         error = "Select a valid End User."
-#                         return render_template("dispatch_create.html", role=role, end_users=end_users, parent_dispatches=parent_dispatches, error=error)
-#                     to_user = User.query.get(to_user_id)
-#                     if not to_user or to_user.role != "End User":
-#                         error = "Selected receiver must be an End User."
-#                         return render_template("dispatch_create.html", role=role, end_users=end_users, parent_dispatches=parent_dispatches, error=error)
-
-#                 if not parent_id_raw:
-#                     error = "Select which empty dispatch (A→B) batch you are consuming."
-#                     return render_template("dispatch_create.html", role=role, end_users=end_users, parent_dispatches=parent_dispatches, error=error)
-
-#                 try:
-#                     parent_id = int(parent_id_raw)
-#                 except Exception:
-#                     error = "Invalid parent dispatch selected."
-#                     return render_template("dispatch_create.html", role=role, end_users=end_users, parent_dispatches=parent_dispatches, error=error)
-
-#                 parent = DispatchData.query.get(parent_id)
-#                 if not parent or parent.to_user_id != current_user_id or parent.dispatch_type != "empty" or parent.status != "Received":
-#                     error = "Selected parent dispatch is not valid (must be an A→B empty dispatch received by you)."
-#                     return render_template("dispatch_create.html", role=role, end_users=end_users, parent_dispatches=parent_dispatches, error=error)
-
-#                 consumed_on_parent = db.session.query(db.func.coalesce(db.func.sum(DispatchData.flc_qty), 0)).filter(DispatchData.parent_dispatch_id == parent.id).scalar() or 0
-#                 available = parent.flc_qty - consumed_on_parent
-#                 if flc_qty > available:
-#                     error = f"Cannot dispatch {flc_qty} FLCs — only {available} empties available from parent dispatch {parent.id}."
-#                     return render_template("dispatch_create.html", role=role, end_users=end_users, parent_dispatches=parent_dispatches, error=error)
-
-#                 new_dispatch = DispatchData(
-#                     from_user_id=current_user_id,
-#                     to_user_id=to_user_id,
-#                     dispatch_type="filled",
-#                     parent_dispatch_id=parent.id,
-#                     from_role=current_user.role,
-#                     to_role=to_user.role,
-#                     component=component,
-#                     flc_qty=flc_qty,
-#                     component_qty=component_qty,
-#                     status="Pending",
-#                     remarks=remarks,
-#                     date_time=datetime.utcnow()
-#                 )
-#                 try:
-#                     db.session.add(new_dispatch)
-#                     db.session.commit()
-#                     flash(f"Filled dispatch created to End User (ID: {new_dispatch.id})", "success")
-#                     return redirect(url_for("dispatch_create"))
-#                 except Exception as e:
-#                     db.session.rollback()
-#                     app.logger.exception("Failed to create filled dispatch")
-#                     error = f"DB error: {e}"
-#             else:
-#                 error = "Your role cannot create dispatches here."
-
-#     # Render form depending on role
-#     if role == "Supplier":
-#         return render_template("dispatch_create.html", role=role, receiver_candidates=receiver_candidates, error=error)
-#     elif role == "Intermediate":
-#         return render_template("dispatch_create.html", role=role, end_users=end_users, parent_dispatches=parent_dispatches, error=error)
-#     else:
-#         flash("You don't have permissions to create dispatches.", "warning")
-#         return redirect(url_for("dashboard"))
-
-
-
 @app.route('/dispatch_create', methods=['GET', 'POST'])
 @login_required
 @role_required('Supplier', 'Intermediate')
@@ -389,17 +237,22 @@ def dispatch_create():
     receiver_candidates = []
     end_users = []
     parent_dispatches = []
+    components = []  # components list for supplier form
 
     # If Supplier: list Intermediate users to send empties to.
     # If Intermediate: list potential End Users + list of A->B empty dispatches received (as parents).
     if role == "Supplier":
         receiver_candidates = User.query.filter_by(role="Intermediate").order_by(User.username).all()
+        # fetch components from DB to show in dropdown
+        components = Component.query.order_by(Component.name).all()
+
     elif role == "Intermediate":
         end_users = User.query.filter_by(role="End User").order_by(User.username).all()
         # Candidate parent A->B empty dispatches that are Received and still have empties available
         empties = DispatchData.query.filter_by(to_user_id=current_user_id, dispatch_type="empty", status="Received").all()
         for d in empties:
-            consumed = db.session.query(db.func.coalesce(db.func.sum(DispatchData.flc_qty), 0)).filter(DispatchData.parent_dispatch_id == d.id).scalar() or 0
+            consumed = db.session.query(db.func.coalesce(db.func.sum(DispatchData.flc_qty), 0))\
+                .filter(DispatchData.parent_dispatch_id == d.id).scalar() or 0
             available = d.flc_qty - consumed
             if available > 0:
                 parent_dispatches.append((d, available))
@@ -423,12 +276,18 @@ def dispatch_create():
                     to_user_id = int(request.form.get("to_user_id"))
                 except Exception:
                     error = "Select a valid Intermediate to send empties to."
-                    return render_template("dispatch_create.html", role=role, receiver_candidates=receiver_candidates, error=error)
+                    return render_template("dispatch_create.html", role=role, receiver_candidates=receiver_candidates, components=components, error=error)
 
                 to_user = User.query.get(to_user_id)
                 if not to_user or to_user.role != "Intermediate":
                     error = "Selected receiver is not an Intermediate user."
-                    return render_template("dispatch_create.html", role=role, receiver_candidates=receiver_candidates, error=error)
+                    return render_template("dispatch_create.html", role=role, receiver_candidates=receiver_candidates, components=components, error=error)
+
+                # Validate component exists in DB (recommended)
+                comp_obj = Component.query.filter_by(name=component).first()
+                if not comp_obj:
+                    flash("Selected component not found. Please add it first.", "warning")
+                    return redirect(url_for("add_component"))
 
                 new_dispatch = DispatchData(
                     from_user_id=current_user_id,
@@ -502,7 +361,8 @@ def dispatch_create():
                     error = "Selected parent dispatch is not valid (must be an A→B empty dispatch received by you)."
                     return render_template("dispatch_create.html", role=role, end_users=end_users, parent_dispatches=parent_dispatches, error=error)
 
-                consumed_on_parent = db.session.query(db.func.coalesce(db.func.sum(DispatchData.flc_qty), 0)).filter(DispatchData.parent_dispatch_id == parent.id).scalar() or 0
+                consumed_on_parent = db.session.query(db.func.coalesce(db.func.sum(DispatchData.flc_qty), 0))\
+                    .filter(DispatchData.parent_dispatch_id == parent.id).scalar() or 0
                 available = parent.flc_qty - consumed_on_parent
                 if flc_qty > available:
                     error = f"Cannot dispatch {flc_qty} FLCs — only {available} empties available from parent dispatch {parent.id}."
@@ -526,6 +386,14 @@ def dispatch_create():
                 try:
                     db.session.add(new_dispatch)
                     db.session.commit()
+
+                    # ✅ Step 4: Mark component as fixed in Component table (if exists)
+                    comp = Component.query.filter_by(name=component).first()
+                    if comp:
+                        comp.is_fixed = True
+                        comp.fixed_date = datetime.utcnow()
+                        db.session.commit()
+
                     flash(f"Filled dispatch created to End User (ID: {new_dispatch.id}) and marked as Delivered.", "success")
                     return redirect(url_for("dispatch_create"))
                 except Exception as e:
@@ -537,13 +405,12 @@ def dispatch_create():
 
     # Render form depending on role
     if role == "Supplier":
-        return render_template("dispatch_create.html", role=role, receiver_candidates=receiver_candidates, error=error)
+        return render_template("dispatch_create.html", role=role, receiver_candidates=receiver_candidates, components=components, error=error)
     elif role == "Intermediate":
         return render_template("dispatch_create.html", role=role, end_users=end_users, parent_dispatches=parent_dispatches, error=error)
     else:
         flash("You don't have permissions to create dispatches.", "warning")
         return redirect(url_for("dashboard"))
-
 
 # ------------------- RECEIVE -------------------
 @app.route("/dispatch_receive", methods=["GET", "POST"])
@@ -650,39 +517,6 @@ def returns():
     return render_template('returns.html', dispatches=dispatches, returns=all_returns)
 
 # ------------------- REPORTS -------------------
-# @app.route("/reports")
-# @login_required
-# def reports():
-#     cycle_report = DispatchData.query.order_by(DispatchData.id.desc()).all()
-#     component_data = defaultdict(lambda: {"flc_qty": 0, "component_qty": 0})
-#     for d in DispatchData.query.all():
-#         component_data[d.component]["flc_qty"] += d.flc_qty
-#         component_data[d.component]["component_qty"] += d.component_qty
-
-#     received_dispatches = DispatchData.query.filter_by(status="Received").all()
-#     returned_dispatch_ids = {r.dispatch_id for r in Returned.query.all()}
-#     pending_returns = [d for d in received_dispatches if d.id not in returned_returns_ids()] if False else None
-
-#     # (Simpler: pending returns are received dispatches whose id is not present in Returned.dispatch_id)
-#     returned_dispatch_ids = {r.dispatch_id for r in Returned.query.all()}
-#     pending_returns = [d for d in received_dispatches if d.id not in returned_dispatch_ids]
-
-#     remarks_list = []
-#     for d in DispatchData.query.filter(DispatchData.remarks != None).all():
-#         if d.remarks and d.remarks.strip():
-#             remarks_list.append({"id": d.id, "type": "Dispatch", "remarks": d.remarks})
-#     for r in Returned.query.filter(Returned.remarks != None).all():
-#         if r.remarks and r.remarks.strip():
-#             remarks_list.append({"id": r.id, "type": "Return", "remarks": r.remarks})
-
-#     return render_template("reports.html",
-#                            cycle_report=cycle_report,
-#                            component_report=component_data,
-#                            pending_returns=pending_returns,
-#                            remarks=remarks_list)
-
-
-# ---------- Replace your existing /reports route with this ----------
 @app.route("/reports")
 @login_required
 def reports():
@@ -820,8 +654,40 @@ def reports():
         role=role
     )
 
+# ------------------- ADD COMPONENT (SUPPLIER SIDE) -------------------
+@app.route('/add_component', methods=['GET', 'POST'])
+@login_required
+@role_required('Supplier')
+def add_component():
+    user_id = session.get("user_id")
+    if request.method == 'POST':
+        name = request.form.get('name', '').strip()
+        description = request.form.get('description', '').strip()
 
+        if not name:
+            flash("Component name is required.", "warning")
+            return redirect(url_for('add_component'))
 
+        # Check for duplicate
+        existing = Component.query.filter_by(name=name).first()
+        if existing:
+            flash("This component already exists.", "warning")
+            return redirect(url_for('add_component'))
+
+        # Save to DB
+        new_comp = Component(name=name, description=description)
+        try:
+            db.session.add(new_comp)
+            db.session.commit()
+            flash(f"Component '{name}' added successfully!", "success")
+        except Exception as e:
+            db.session.rollback()
+            flash(f"Failed to add component: {e}", "danger")
+        return redirect(url_for('add_component'))
+
+    # GET: show all components
+    components = Component.query.order_by(Component.created_at.desc()).all()
+    return render_template('add_component.html', components=components)
 
 # ------------------- DB INIT & RUN -------------------
 if __name__ == "__main__":

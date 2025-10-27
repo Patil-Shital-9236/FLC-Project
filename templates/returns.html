@@ -25,9 +25,14 @@
 
 <div class="container mt-5">
   <h3 class="text-primary mb-4">Return Entry</h3>
-  {% if success %}
-  <div class="alert alert-success">{{ success }}</div>
-  {% endif %}
+  
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% if messages %}
+      {% for cat, msg in messages %}
+        <div class="alert alert-{{ cat }}">{{ msg }}</div>
+      {% endfor %}
+    {% endif %}
+  {% endwith %}
 
   <div class="card shadow p-4 mb-4">
     <form method="POST" action="{{ url_for('returns') }}">
@@ -53,8 +58,6 @@
       <tr>
         <th>ID</th>
         <th>Dispatch ID</th>
-        <th>From</th>
-        <th>To</th>
         <th>FLC Qty</th>
         <th>Remarks</th>
         <th>Date/Time</th>
@@ -65,10 +68,8 @@
       <tr>
         <td>{{ r.id }}</td>
         <td>{{ r.dispatch_id }}</td>
-        <td>{{ r.from_role }}</td>
-        <td>{{ r.to_role }}</td>
         <td>{{ r.flc_qty }}</td>
-        <td>{{ r.remarks }}</td>
+        <td>{{ r.remarks or '-' }}</td>
         <td>{{ r.date_time }}</td>
       </tr>
       {% endfor %}
